@@ -1,0 +1,525 @@
+--[[  SIMPLE - impor otomatis map + isi script (Delta Executor)
+Satu ketukan: pilih file .rbxm/.rbxl, semua langsung diimpor beserta kode
+LocalScript (client), Script, dan ModuleScript, lalu dijalankan otomatis.
+Jalankan: loadstring(game:HttpGet("URL_RAW_KAMU"))()
+Tanpa klik: getgenv().MV_AUTO = "map.rbxm" (atau true) sebelum loadstring ]]
+
+local TS, UIS, Pl = game:GetService("TweenService"), game:GetService("UserInputService"), game:GetService("Players")
+local byte, sub, unpack, pack = string.byte, string.sub, string.unpack, string.pack
+
+-- ===== pembaca RBXM/RBXL (untuk verifikasi & pemulihan script) =====
+local function lz4(s)
+	local out, o, i, n = {}, 0, 1, #s
+	while i <= n do
+		local t = byte(s, i); i += 1
+		local l = t // 16
+		if l == 15 then local b repeat b = byte(s, i); i += 1; l += b until b ~= 255 end
+		for k = 0, l - 1 do o += 1; out[o] = byte(s, i + k) end
+		i += l
+		if i > n then break end
+		local off = byte(s, i) + byte(s, i + 1) * 256; i += 2
+		local m = t % 16
+		if m == 15 then local b repeat b = byte(s, i); i += 1; m += b until b ~= 255 end
+		for k = 1, m + 4 do o += 1; out[o] = out[o - off] end
+	end
+	local p = {}
+	for a = 1, o, 4000 do p[#p + 1] = string.char(table.unpack(out, a, math.min(a + 3999, o))) end
+	return table.concat(p)
+end
+local function u8(r) r.p += 1 return byte(r.s, r.p - 1) end
+local function u32(r) r.p += 4 return (unpack("<I4", r.s, r.p - 4)) end
+local function str(r) local l = u32(r) r.p += l return sub(r.s, r.p - l, r.p - 1) end
+local function refs(r, n)
+	local s, b, t, prev = r.s, r.p, {}, 0
+	for k = 1, n do
+		local v = byte(s, b + k - 1) * 16777216 + byte(s, b + n + k - 1) * 65536 + byte(s, b + 2 * n + k - 1) * 256 + byte(s, b + 3 * n + k - 1)
+		prev += (v % 2 == 0) and v // 2 or -((v + 1) // 2)
+		t[k] = prev
+	end
+	r.p += 4 * n
+	return t
+end
+local SC = {Script = true, LocalScript = true, ModuleScript = true}
+-- true bila isi script kosong / hasil decompile gagal (mis. "Not found.")
+local function bad(s)
+	if not s or #s == 0 then return true end
+	local h = s:sub(1, 160):lower()
+	if #s < 60 and h:match("^%s*not found%.?%s*$") then return true end
+	return h:find("decompil") ~= nil and (h:find("fail") ~= nil or h:find("error") ~= nil)
+end
+
+-- return map "path#urutan" -> {class, source}, total script, script berisi kode
+local function readScripts(data)
+	assert(sub(data, 1, 8) == "<roblox!", "Bukan file RBXM/RBXL biner")
+	local cls, nodes, roots, p = {}, {}, {}, 33
+	while p <= #data do
+		local name = sub(data, p, p + 3)
+		local cl, ul = unpack("<I4I4", data, p + 4)
+		p += 16
+		local ch
+		if cl == 0 then ch = sub(data, p, p + ul - 1); p += ul else ch = lz4(sub(data, p, p + cl - 1)); p += cl end
+		if name == "END\0" then break end
+		local r = {s = ch, p = 1}
+		if name == "INST" then
+			local id, cn = u32(r), str(r); u8(r)
+			local rf = refs(r, u32(r))
+			cls[id] = {cn, rf}
+			for _, x in ipairs(rf) do nodes[x] = {cls = cn, kids = {}} end
+		elseif name == "PROP" then
+			local c, pn, ty = cls[u32(r)], str(r), u8(r)
+			if c and ty == 1 and (pn == "Name" or pn == "Source") then
+				for _, x in ipairs(c[2]) do nodes[x][pn == "Name" and "name" or "src"] = str(r) end
+			end
+		elseif name == "PRNT" then
+			u8(r)
+			local n = u32(r)
+			local kids, pars = refs(r, n), refs(r, n)
+			for k = 1, n do
+				local c, pa = nodes[kids[k]], pars[k]
+				if c then
+					if nodes[pa] then table.insert(nodes[pa].kids, c) else roots[#roots + 1] = c end
+				end
+			end
+		end
+	end
+	local out, total, with = {}, 0, 0
+	local function walk(list, prefix, pp)
+		local seen = {}
+		for _, nd in ipairs(list) do
+			local nm = nd.name or nd.cls
+			seen[nm] = (seen[nm] or 0) + 1
+			local key = prefix .. "/" .. nm .. "#" .. seen[nm]
+			local full = pp == "" and nm or (pp .. "." .. nm)
+			if SC[nd.cls] then
+				total += 1
+				if not bad(nd.src) then with += 1 end
+				out[key] = {nd.cls, nd.src or "", full}
+			end
+			walk(nd.kids, key, full)
+		end
+	end
+	walk(roots, "", "")
+	return out, total, with
+end
+
+-- ===== helper script =====
+local function timeout(fn, secs)
+	local done, ok, res = false
+	task.spawn(function() ok, res = pcall(fn); done = true end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < secs do task.wait(0.05) end
+	if not done then return false end
+	return ok, res
+end
+local function getSource(s)
+	local ok, src = pcall(function() return s.Source end)
+	if ok and type(src) == "string" and not bad(src) then return src end
+	if typeof(decompile) == "function" then
+		local ok2, d = timeout(function() return decompile(s) end, 10)
+		if ok2 and type(d) == "string" and not bad(d) then return d end
+	end
+end
+local function setSource(i, src)
+	if typeof(setscriptsource) == "function" and pcall(setscriptsource, i, src) then return true end
+	if typeof(sethiddenproperty) == "function" and pcall(sethiddenproperty, i, "Source", src) then return true end
+	return (pcall(function() i.Source = src end))
+end
+-- ===== registri kode: viewer Dex membaca script hasil impor lewat decompile / .Source =====
+local Reg = setmetatable({}, {__mode = "k"})
+local hooked = false
+local function installHooks()
+	if hooked then return end
+	hooked = true
+	local genv = (getgenv and getgenv()) or _G
+	genv.MV_SOURCES = Reg
+	for _, name in ipairs({"decompile", "getscriptsource"}) do
+		local fn = genv[name]
+		if typeof(fn) == "function" then
+			local orig
+			local wrapper = function(sc, ...)
+				local src = Reg[sc]
+				if src then return src end
+				return orig(sc, ...)
+			end
+			if typeof(newcclosure) == "function" then wrapper = newcclosure(wrapper) end
+			local ok, o = false, nil
+			if typeof(hookfunction) == "function" then ok, o = pcall(hookfunction, fn, wrapper) end
+			if ok and o then orig = o else orig = fn; genv[name] = wrapper end
+		end
+	end
+	if typeof(hookmetamethod) == "function" then
+		pcall(function()
+			local old
+			local h = function(self, k)
+				if k == "Source" then
+					local src = Reg[self]
+					if src then return src end
+				end
+				return old(self, k)
+			end
+			if typeof(newcclosure) == "function" then h = newcclosure(h) end
+			old = hookmetamethod(game, "__index", h)
+		end)
+	end
+end
+local function clean(s) return ((s:gsub("[^%w%-_ ]", "_"))) end
+local function fmt(t) return string.format("%02d:%02d", math.floor(t / 60), math.floor(t % 60)) end
+local function keyed(list, prefix, out)
+	local seen = {}
+	for _, i in ipairs(list) do
+		seen[i.Name] = (seen[i.Name] or 0) + 1
+		local k = prefix .. "/" .. i.Name .. "#" .. seen[i.Name]
+		out[k] = i
+		keyed(i:GetChildren(), k, out)
+	end
+end
+local function backup(folder, items)
+	if typeof(makefolder) ~= "function" or typeof(writefile) ~= "function" then return 0 end
+	pcall(makefolder, folder)
+	local m, n = {}, 0
+	for i, it in ipairs(items) do
+		local f
+		if not bad(it.src) then
+			local fn = string.format("%s/%04d_%s.lua", folder, i, clean(it.inst.Name))
+			if pcall(writefile, fn, it.src) then n += 1; f = fn end
+		end
+		m[#m + 1] = (f or "-") .. " | " .. it.path .. " | " .. it.class
+	end
+	pcall(writefile, folder .. "/_manifest.txt", table.concat(m, "\n"))
+	return n
+end
+
+-- ===== runtime: jalankan kode script dari file dengan require & penanganan error =====
+local function newRuntime(items, o, notify)
+	local base = (getfenv and getfenv()) or _G
+	local byInst, byPath, cache, loading = {}, {}, {}, {}
+	for _, it in ipairs(items) do
+		if it.inst then byInst[it.inst] = it end
+		byPath[it.path] = it
+		it.err = nil
+		it.status = bad(it.src) and "empty" or "wait"
+	end
+	local function mkStub(name)
+		return setmetatable({}, {
+			__index = function(_, k) return mkStub(name .. "." .. tostring(k)) end,
+			__call = function() return mkStub(name .. "()") end,
+			__newindex = function() end,
+			__tostring = function() return "stub:" .. name end,
+		})
+	end
+	local mkenv
+	local function req(m)
+		local it = typeof(m) == "Instance" and byInst[m]
+		if not it then
+			local ok, r = pcall(require, m)
+			if ok then return r end
+			if o.safe then return mkStub(typeof(m) == "Instance" and m.Name or tostring(m)) end
+			error(r, 2)
+		end
+		if cache[m] ~= nil then return cache[m] end
+		if loading[m] then error("circular require: " .. m.Name, 2) end
+		if it.status == "empty" then
+			it.status, it.err = "stub", "kode modul kosong / gagal didecompile saat disalin"
+			notify()
+			if o.safe then cache[m] = mkStub(m.Name) return cache[m] end
+			error("modul kosong: " .. m.Name, 2)
+		end
+		loading[m] = true
+		local fn, err = loadstring(it.src, "=" .. it.path)
+		local ok, res
+		if fn then pcall(setfenv, fn, mkenv(m)); ok, res = pcall(fn) else ok, res = false, err end
+		loading[m] = nil
+		if not ok then
+			it.status, it.err = "err", tostring(res)
+			notify()
+			if o.safe then cache[m] = mkStub(m.Name) return cache[m] end
+			error(res, 2)
+		end
+		it.status = "ok"
+		cache[m] = res
+		notify()
+		return res
+	end
+	mkenv = function(inst) return setmetatable({script = inst, require = req}, {__index = base}) end
+
+	local rt = {}
+	local function skipped(it)
+		local p = it.path:lower()
+		for _, pat in ipairs(o.skip or {}) do if p:find(pat, 1, true) then return true end end
+	end
+	function rt.runItem(it)
+		if not it.inst or it.status == "empty" then return end
+		if it.class == "ModuleScript" then
+			local ok, e = pcall(req, it.inst)
+			if not ok then it.status, it.err = "err", tostring(e) end
+			notify()
+			return
+		end
+		local fn, err = loadstring(it.src, "=" .. it.path)
+		if not fn then it.status, it.err = "err", tostring(err); notify() return end
+		pcall(setfenv, fn, mkenv(it.inst))
+		it.status, it.err = "run", nil
+		notify()
+		task.spawn(function()
+			local ok, e = pcall(fn)
+			if not ok then it.status, it.err = "err", tostring(e)
+			elseif it.status == "run" then it.status = "ok" end
+			notify()
+		end)
+	end
+	function rt.runAll()
+		local order = {}
+		for _, it in ipairs(items) do
+			if it.inst and it.status ~= "empty" then
+				local okD, dis = pcall(function() return it.inst.Disabled end)
+				if skipped(it) or (okD and dis) then it.status = "skip"
+				elseif it.class == "LocalScript" and o.runLocal then order[#order + 1] = it
+				elseif it.class == "Script" and o.runServer then order[#order + 1] = it end
+			end
+		end
+		if o.preload then
+			for _, it in ipairs(items) do
+				if it.class == "ModuleScript" and it.status == "wait" and not skipped(it) then pcall(req, it.inst) end
+			end
+		end
+		for i, it in ipairs(order) do
+			rt.runItem(it)
+			if i % 4 == 0 then task.wait() end
+		end
+		return #order
+	end
+	local conns = {}
+	local okSC, SCx = pcall(function() return game:GetService("ScriptContext") end)
+	if okSC then
+		conns[1] = SCx.Error:Connect(function(msg)
+			local p = tostring(msg):match("^(.-):%d+:")
+			local it = p and byPath[p]
+			if it and it.status ~= "err" then it.status, it.err = "err", tostring(msg); notify() end
+		end)
+	end
+	function rt.stop() for _, c in ipairs(conns) do c:Disconnect() end end
+	return rt
+end
+
+
+-- ===== UI sederhana =====
+local BG, CARD, C2 = Color3.fromRGB(12, 14, 22), Color3.fromRGB(26, 30, 46), Color3.fromRGB(35, 40, 62)
+local ACC, TX, MUT = Color3.fromRGB(124, 92, 255), Color3.fromRGB(236, 239, 250), Color3.fromRGB(140, 149, 178)
+local FB, FM, FC, XL = Enum.Font.GothamBold, Enum.Font.GothamMedium, Enum.Font.Code, Enum.TextXAlignment.Left
+local function new(c, p, par)
+	local o = Instance.new(c)
+	for k, v in pairs(p) do o[k] = v end
+	o.Parent = par
+	return o
+end
+local function rnd(o, r) new("UICorner", {CornerRadius = UDim.new(0, r or 10)}, o) return o end
+local function lbl(par, t, sz, col, font, pos, size)
+	return new("TextLabel", {BackgroundTransparency = 1, Text = t, TextSize = sz, TextColor3 = col or TX, Font = font or FM, TextXAlignment = XL,
+		TextTruncate = Enum.TextTruncate.AtEnd, Position = pos or UDim2.new(), Size = size or UDim2.new(1, 0, 1, 0)}, par)
+end
+local function btn(par, t, pos, size, bg)
+	return rnd(new("TextButton", {Text = t, TextSize = 13, Font = FB, TextColor3 = TX, AutoButtonColor = false,
+		BackgroundColor3 = bg or C2, Position = pos, Size = size}, par))
+end
+
+local host
+do
+	local ok, h = pcall(function() return gethui() end)
+	if ok and h then host = h else
+		local ok2, c = pcall(function() return game:GetService("CoreGui") end)
+		host = ok2 and c or Pl.LocalPlayer:WaitForChild("PlayerGui")
+	end
+end
+local old = host:FindFirstChild("MapVaultSimple")
+if old then old:Destroy() end
+local gui = new("ScreenGui", {Name = "MapVaultSimple", ResetOnSpawn = false, DisplayOrder = 999, IgnoreGuiInset = true}, host)
+local win = rnd(new("Frame", {BackgroundColor3 = BG, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromScale(0.66, 0.82), ClipsDescendants = true}, gui), 16)
+local top = new("Frame", {BackgroundColor3 = Color3.fromRGB(19, 22, 34), Size = UDim2.new(1, 0, 0, 44)}, win)
+lbl(top, "MAPVAULT SIMPLE", 15, TX, FB, UDim2.new(0, 16, 0, 0), UDim2.new(0.7, 0, 1, 0))
+local bX = btn(top, "X", UDim2.new(1, -42, 0.5, -14), UDim2.new(0, 30, 0, 28))
+bX.MouseButton1Click:Connect(function() gui:Destroy() end)
+
+local drag, ds, sp
+local function ptr(i) return i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 end
+top.InputBegan:Connect(function(i) if ptr(i) then drag, ds, sp = true, i.Position, win.Position end end)
+local c1 = UIS.InputChanged:Connect(function(i)
+	if drag and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+		local d = i.Position - ds
+		win.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+	end
+end)
+local c2 = UIS.InputEnded:Connect(function(i) if ptr(i) then drag = false end end)
+
+local L = new("Frame", {BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 54), Size = UDim2.new(0.38, -18, 1, -66)}, win)
+local bRef = btn(L, "Muat ulang daftar", UDim2.new(), UDim2.new(1, 0, 0, 30))
+local list = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 38), Size = UDim2.new(1, 0, 1, -38),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, L)
+new("UIListLayout", {Padding = UDim.new(0, 6)}, list)
+
+local Rg = new("Frame", {BackgroundTransparency = 1, Position = UDim2.new(0.38, 0, 0, 54), Size = UDim2.new(0.62, -12, 1, -66)}, win)
+local stage = lbl(Rg, "Ketuk file di kiri untuk impor otomatis.", 13, TX, FM, UDim2.new(), UDim2.new(1, 0, 0, 20))
+local barBg = rnd(new("Frame", {BackgroundColor3 = CARD, Position = UDim2.new(0, 0, 0, 26), Size = UDim2.new(1, 0, 0, 10)}, Rg), 5)
+local fill = rnd(new("Frame", {BackgroundColor3 = ACC, Size = UDim2.new(0, 0, 1, 0)}, barBg), 5)
+local function prog(t, p)
+	stage.Text = t
+	TS:Create(fill, TweenInfo.new(0.2), {Size = UDim2.new(p, 0, 1, 0)}):Play()
+end
+local runOn = true
+local bRun = btn(Rg, "JALANKAN SCRIPT: ON", UDim2.new(0, 0, 0, 44), UDim2.new(1, 0, 0, 34))
+bRun.MouseButton1Click:Connect(function()
+	runOn = not runOn
+	bRun.Text = "JALANKAN SCRIPT: " .. (runOn and "ON" or "OFF")
+	bRun.BackgroundColor3 = runOn and ACC or C2
+end)
+bRun.BackgroundColor3 = ACC
+local logHolder = rnd(new("Frame", {BackgroundColor3 = CARD, Position = UDim2.new(0, 0, 0, 86), Size = UDim2.new(1, 0, 1, -86)}, Rg), 12)
+local sf = new("ScrollingFrame", {BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 10, 0, 10), Size = UDim2.new(1, -20, 1, -20),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), ScrollBarThickness = 3}, logHolder)
+local lt = new("TextLabel", {BackgroundTransparency = 1, RichText = true, TextWrapped = true, TextXAlignment = XL, TextYAlignment = Enum.TextYAlignment.Top,
+	AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.new(1, -6, 0, 0), Font = FC, TextSize = 12, TextColor3 = MUT, Text = ""}, sf)
+local lines, colr = {}, {ok = "#50dc96", err = "#ff6478", warn = "#ffbe50"}
+local function log(m, k)
+	m = m:gsub("&", "&amp;"):gsub("<", "&lt;")
+	lines[#lines + 1] = string.format('<font color="%s">%s</font>', colr[k or ""] or "#8c95b2", m)
+	if #lines > 80 then table.remove(lines, 1) end
+	lt.Text = table.concat(lines, "\n")
+	task.defer(function() sf.CanvasPosition = Vector2.new(0, 1e6) end)
+end
+
+-- ===== impor otomatis: objek + kode script + jalankan =====
+local missing, lsConn = {}, nil
+local rt
+gui.Destroying:Connect(function()
+	c1:Disconnect(); c2:Disconnect()
+	if rt then rt.stop() end
+	if lsConn then lsConn:Disconnect() end
+end)
+local running = false
+local function importAuto(path)
+	if running then return end
+	local okR, data = pcall(readfile, path)
+	if not okR or type(data) ~= "string" then log("Gagal membaca file: " .. tostring(data), "err") return end
+	running = true
+	task.spawn(function()
+		lines = {}; lt.Text = ""
+		local name = tostring(path):match("[^/\\]+$") or tostring(path)
+		if rt then rt.stop() end
+		missing = {}
+		if not lsConn then
+			local ok, LS = pcall(function() return game:GetService("LogService") end)
+			if ok then
+				lsConn = LS.MessageOut:Connect(function(msg)
+					local t = tostring(msg):match("Infinite yield possible on '(.-)'")
+					if t then missing[t] = true end
+				end)
+			end
+		end
+		prog("Membaca " .. name .. " ...", 0.1)
+		local okM, map = pcall(readScripts, data)
+		if not okM then map = {} end
+
+		prog("Mengimpor objek ...", 0.3)
+		local ok, objs = pcall(function()
+			local l = game:GetObjects(getcustomasset(path))
+			for _, v in ipairs(l) do v.Parent = workspace end
+			return l
+		end)
+		if not ok or type(objs) ~= "table" or #objs == 0 then
+			log("Gagal impor: " .. tostring(objs), "err")
+			prog("Gagal", 0)
+			running = false
+			return
+		end
+		local total = 0
+		for _, v in ipairs(objs) do total += 1 + #v:GetDescendants() end
+		log(total .. " objek diimpor ke Workspace.", "ok")
+
+		prog("Memasang kode script ...", 0.55)
+		local live, items = {}, {}
+		keyed(objs, "", live)
+		local cnt = {LocalScript = {0, 0}, Script = {0, 0}, ModuleScript = {0, 0}}
+		for key, rec in pairs(map) do
+			local inst = live[key]
+			if inst and inst:IsA("LuaSourceContainer") then
+				items[#items + 1] = {inst = inst, src = rec[2], path = inst:GetFullName(), class = rec[1]}
+				local c = cnt[rec[1]]
+				if c then c[1] += 1; if not bad(rec[2]) then c[2] += 1 end end
+			end
+		end
+		table.sort(items, function(a, b) return a.path < b.path end)
+		for _, it in ipairs(items) do
+			if not bad(it.src) then Reg[it.inst] = it.src; setSource(it.inst, it.src) end
+		end
+		installHooks()
+		log(string.format("Client (LocalScript): %d dari %d berisi kode", cnt.LocalScript[2], cnt.LocalScript[1]), "ok")
+		log(string.format("Server (Script): %d dari %d berisi kode", cnt.Script[2], cnt.Script[1]), "ok")
+		log(string.format("Module (ModuleScript): %d dari %d berisi kode", cnt.ModuleScript[2], cnt.ModuleScript[1]), "ok")
+		local folder = clean(((name):gsub("%.%w+$", ""))) .. "_scripts"
+		local nb = backup(folder, items)
+		if nb > 0 then log(nb .. " kode dicadangkan ke folder " .. folder, "ok") end
+
+		prog("Menjalankan script ...", 0.8)
+		rt = newRuntime(items, {safe = true, preload = true, runLocal = runOn, runServer = runOn, skip = {}}, function() end)
+		local n = runOn and rt.runAll() or 0
+		prog("Selesai", 1)
+		log(runOn and (n .. " script dijalankan dari kode file.") or "Script tidak dijalankan (saklar OFF).", "ok")
+		running = false
+
+		task.delay(4, function()
+			local c = {run = 0, ok = 0, err = 0, stub = 0, empty = 0}
+			for _, it in ipairs(items) do if c[it.status] then c[it.status] += 1 end end
+			log(string.format("Ringkasan: %d berjalan, %d selesai, %d error, %d stub, %d kosong.", c.run, c.ok, c.err, c.stub, c.empty),
+				(c.err + c.stub) == 0 and "ok" or "warn")
+			local shown = 0
+			for _, it in ipairs(items) do
+				if (it.status == "err" or it.status == "stub") and shown < 8 then
+					shown += 1
+					log("- " .. it.path .. ": " .. tostring(it.err):sub(1, 90), "warn")
+				end
+			end
+			local ml = {}
+			for t in pairs(missing) do ml[#ml + 1] = t end
+			table.sort(ml)
+			if #ml > 0 then
+				log("Menunggu objek yang tidak ada di game ini:", "warn")
+				for i = 1, math.min(#ml, 6) do log("  " .. ml[i], "warn") end
+			end
+		end)
+	end)
+end
+
+local function findFiles()
+	local out = {}
+	if typeof(listfiles) ~= "function" then return out end
+	local ok, files = pcall(listfiles, "")
+	if not ok or type(files) ~= "table" then ok, files = pcall(listfiles, ".") end
+	if not ok or type(files) ~= "table" then return out end
+	for _, f in ipairs(files) do
+		local low = tostring(f):lower()
+		if low:match("%.rbxm$") or low:match("%.rbxl$") then out[#out + 1] = f end
+	end
+	table.sort(out)
+	return out
+end
+local function loadFiles()
+	for _, c in ipairs(list:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+	local files = findFiles()
+	for _, f in ipairs(files) do
+		local b = rnd(new("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = CARD, Size = UDim2.new(1, -6, 0, 46)}, list), 12)
+		lbl(b, tostring(f):match("[^/\\]+$") or tostring(f), 13, TX, FM, UDim2.new(0, 12, 0, 0), UDim2.new(1, -24, 1, 0))
+		b.MouseButton1Click:Connect(function() importAuto(f) end)
+	end
+	if #files == 0 then log("Tidak ada file .rbxm/.rbxl di folder workspace Delta.", "warn") end
+end
+bRef.MouseButton1Click:Connect(loadFiles)
+loadFiles()
+
+local genv = (getgenv and getgenv()) or _G
+if genv.MV_AUTO then
+	task.spawn(function()
+		task.wait(0.5)
+		local f = genv.MV_AUTO ~= true and tostring(genv.MV_AUTO) or findFiles()[1]
+		if f then importAuto(f) else log("MV_AUTO: tidak ada file .rbxm/.rbxl.", "warn") end
+	end)
+end
